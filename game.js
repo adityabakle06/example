@@ -83,7 +83,7 @@ const GAMEOVER_LOCK = 1.5;
 let fadeIn = 0.5;
 
 const DIFFICULTY_PER_LEVEL = 0.3;
-const MAX_LIVES = 5;                 // (NEW) extra lives can't go above this
+const MAX_LIVES = 5;
 
 function getDifficulty() {
   return 1 + (level - 1) * DIFFICULTY_PER_LEVEL;
@@ -99,6 +99,23 @@ function addScore(points) {
     highScore = score;
     newHighScore = true;
   }
+}
+
+// (NEW) The result of the most recent finished game, as one tidy bundle of data.
+// A leaderboard or database will need exactly this, so we collect it in ONE place.
+let lastRun = null;
+
+function finishRun() {
+  lastRun = {
+    score: score,
+    level: level,
+    seconds: Math.round(gameTime),
+    date: new Date().toISOString()
+  };
+
+  if (newHighScore) saveHighScore();
+
+  // FUTURE: this is the single place where we will send "lastRun" to a leaderboard.
 }
 
 
@@ -151,14 +168,15 @@ const player = {
   invincible: 0,
   shootTimer: 0,
   fireDelay: 0.18,
-  shield: false,        // (NEW) true while a shield bubble protects the ship
-  rapidTimer: 0         // (NEW) seconds of rapid fire left
+  shield: false,
+  rapidTimer: 0
 };
 
 
 // ---------- 7. BULLETS ----------
 const bullets = [];
 const BULLET_SPEED = 700;
+const BULLET_DAMAGE = 10;       // (NEW) how much health one bullet removes from a rock
 
 function shoot() {
   bullets.push({ x: player.x - 15, y: player.y - 8, width: 4, height: 16 });
@@ -173,10 +191,25 @@ let spawnTimer = 1;
 
 const ROCK_COLORS = { 1: "#7f8799", 2: "#8d7456", 3: "#8e5b4b" };
 
-function spawnAsteroid() {
-  const radius = 16 + Math.random() * 26;
-  const hp = radius > 32 ? 3 : (radius > 24 ? 2 : 1);
+// (NEW) Turns a health number into a toughness tier:
+// 1 = weak (grey), 2 = medium (brown), 3 = tough (rusty red)
+function rockTier(hp) {
+  if (hp >= 70) return 3;
+  if (hp >= 40) return 2;
+  return 1;
+}
 
+function spawnAsteroid() {
+  // (CHANGED) 1) Pick the health FIRST: a random two-digit number from 10 to 99.
+  // Raising a random number to a power makes small, weak rocks more common
+  // than giant ones, so giant rocks stay special.
+  const hp = 10 + Math.floor(Math.pow(Math.random(), 1.4) * 90);
+
+  // (CHANGED) 2) The size comes FROM the health: 10 hp = radius 16, 99 hp = radius 44.
+  // That guarantees bigger rock = bigger number.
+  const radius = 16 + ((hp - 10) / 89) * 28;
+
+  // Lumpy outline
   const points = [];
   const corners = 11;
   for (let i = 0; i < corners; i++) {
@@ -185,6 +218,7 @@ function spawnAsteroid() {
     points.push({ x: Math.cos(angle) * dist, y: Math.sin(angle) * dist });
   }
 
+  // Craters
   const craters = [];
   const craterCount = 3 + Math.floor(Math.random() * 2);
   for (let i = 0; i < craterCount; i++) {
@@ -197,17 +231,30 @@ function spawnAsteroid() {
     });
   }
 
+  // (NEW) 3) The curvy path. The rock falls straight down, while its sideways
+  // position swings back and forth like a wave:
+  //     x = baseX + amplitude * sin(phase + age * frequency)
+  const amplitude = 50 + Math.random() * 100;     // how far it swings: 50 to 150 pixels
+  const frequency = 0.9 + Math.random() * 0.9;    // how fast it swings
+  const phase = Math.random() * Math.PI * 2;      // random start, so some go left first, some right
+  const margin = radius + amplitude;              // keeps the whole swing inside the screen
+  const baseX = margin + Math.random() * (canvas.width - margin * 2);
+
   const speedBoost = Math.min(getDifficulty(), 3);
 
   asteroids.push({
-    x: radius + Math.random() * (canvas.width - radius * 2),
+    x: baseX + Math.sin(phase) * amplitude,       // (CHANGED) starting spot on the wave
     y: -radius - 10,
-    vx: (Math.random() - 0.5) * 60,
-    vy: (70 + Math.random() * 90) * speedBoost,
+    baseX: baseX,                                 // (NEW) the center line of the wave
+    amplitude: amplitude,                         // (NEW)
+    frequency: frequency,                         // (NEW)
+    phase: phase,                                 // (NEW)
+    age: 0,                                       // (NEW) seconds since it appeared
+    vy: (70 + Math.random() * 90) * speedBoost,   // falling speed
     radius: radius,
     hp: hp,
     maxHp: hp,
-    color: ROCK_COLORS[hp],
+    color: ROCK_COLORS[rockTier(hp)],
     craters: craters,
     rotation: Math.random() * Math.PI * 2,
     spin: (Math.random() - 0.5) * 2,
@@ -217,29 +264,25 @@ function spawnAsteroid() {
 }
 
 
-// ---------- 9. POWER-UPS (NEW) ----------
+// ---------- 9. POWER-UPS ----------
 const powerups = [];
 
-// The look and message of each kind of power-up
 const POWERUP_INFO = {
   shield: { color: "#00e5ff", letter: "S", label: "SHIELD!" },
   rapid:  { color: "#ffee58", letter: "R", label: "RAPID FIRE!" },
   life:   { color: "#ff4d6d", letter: "+", label: "EXTRA LIFE!" }
 };
 
-// Called every time a rock is destroyed. Sometimes it drops a power-up.
 function maybeDropPowerup(x, y, toughness) {
-  // Bigger rocks drop more often: 12%, 16% or 20%
+  // Tougher rocks drop more often: 12%, 16% or 20%
   const chance = 0.08 + toughness * 0.04;
   if (Math.random() > chance) return;
 
-  // Pick which kind: 45% shield, 40% rapid fire, 15% extra life
   const roll = Math.random();
   let type = "shield";
   if (roll > 0.85) type = "life";
   else if (roll > 0.45) type = "rapid";
 
-  // Already at maximum lives? Give a shield instead.
   if (type === "life" && lives >= MAX_LIVES) type = "shield";
 
   powerups.push({ x: x, y: y, vy: 90, type: type, age: 0 });
@@ -252,7 +295,7 @@ function collectPowerup(p) {
   if (p.type === "shield") {
     player.shield = true;
   } else if (p.type === "rapid") {
-    player.rapidTimer = 8;                    // 8 seconds of fast shooting
+    player.rapidTimer = 8;
   } else if (p.type === "life") {
     lives = Math.min(MAX_LIVES, lives + 1);
   }
@@ -269,13 +312,11 @@ function updatePowerups(dt) {
     p.y += p.vy * dt;
     p.age += dt;
 
-    // Fell off the bottom: gone
     if (p.y > canvas.height + 30) {
       powerups.splice(i, 1);
       continue;
     }
 
-    // Touching the ship? (a generous pickup distance feels good)
     const distance = Math.hypot(p.x - player.x, p.y - player.y);
     if (distance < 16 + player.radius + 10) {
       collectPowerup(p);
@@ -285,12 +326,12 @@ function updatePowerups(dt) {
 }
 
 
-// ---------- 10. FLOATING TEXT POPUPS (NEW) ----------
+// ---------- 10. FLOATING TEXT POPUPS ----------
 const popups = [];
 
 function addPopup(x, y, text, color, size) {
   popups.push({
-    x: Math.max(70, Math.min(canvas.width - 70, x)),   // keep the text on screen
+    x: Math.max(70, Math.min(canvas.width - 70, x)),
     y: y,
     text: text,
     color: color,
@@ -304,7 +345,7 @@ function updatePopups(dt) {
   for (let i = popups.length - 1; i >= 0; i--) {
     const p = popups[i];
 
-    p.y -= 45 * dt;          // float upward
+    p.y -= 45 * dt;
     p.life -= dt;
 
     if (p.life <= 0) {
@@ -352,8 +393,6 @@ for (let i = 0; i < 100; i++) {
   });
 }
 
-// (NEW) The nebula is painted ONCE onto a hidden canvas.
-// Every frame we only copy that finished picture, which is very fast.
 const nebulaCanvas = document.createElement("canvas");
 nebulaCanvas.width = canvas.width;
 nebulaCanvas.height = canvas.height;
@@ -364,21 +403,18 @@ function buildNebula() {
   const W = nebulaCanvas.width;
   const H = nebulaCanvas.height;
 
-  // Each cloud: a position, a size, a color (red, green, blue) and a strength
   const clouds = [
-    { x: 150, y: 120, r: 260, color: "106, 44, 255", a: 0.30 },    // purple
-    { x: 660, y: 260, r: 300, color: "255, 58, 140", a: 0.20 },    // pink
-    { x: 300, y: 470, r: 280, color: "47, 107, 255", a: 0.26 },    // blue
-    { x: 700, y: 540, r: 220, color: "0, 229, 255", a: 0.14 }      // cyan
+    { x: 150, y: 120, r: 260, color: "106, 44, 255", a: 0.30 },
+    { x: 660, y: 260, r: 300, color: "255, 58, 140", a: 0.20 },
+    { x: 300, y: 470, r: 280, color: "47, 107, 255", a: 0.26 },
+    { x: 700, y: 540, r: 220, color: "0, 229, 255", a: 0.14 }
   ];
 
   for (const c of clouds) {
-    // Painted three times (shifted up, normal, shifted down) so the picture
-    // joins up with itself perfectly when it scrolls past the edge.
     for (const shift of [-H, 0, H]) {
       const g = n.createRadialGradient(c.x, c.y + shift, 0, c.x, c.y + shift, c.r);
-      g.addColorStop(0, "rgba(" + c.color + "," + c.a + ")");   // glowing center
-      g.addColorStop(1, "rgba(" + c.color + ",0)");             // fades to invisible
+      g.addColorStop(0, "rgba(" + c.color + "," + c.a + ")");
+      g.addColorStop(1, "rgba(" + c.color + ",0)");
       n.fillStyle = g;
       n.fillRect(0, 0, W, H);
     }
@@ -388,7 +424,6 @@ function buildNebula() {
 buildNebula();
 
 function drawNebula() {
-  // "%" gives the remainder, so y loops from 0 up to the canvas height, then restarts
   const y = nebulaOffset % canvas.height;
   ctx.drawImage(nebulaCanvas, 0, y);
   ctx.drawImage(nebulaCanvas, 0, y - canvas.height);
@@ -413,14 +448,14 @@ function startGame() {
   player.vy = 0;
   player.shootTimer = 0;
   player.invincible = 0;
-  player.shield = false;          // (NEW)
-  player.rapidTimer = 0;          // (NEW)
+  player.shield = false;
+  player.rapidTimer = 0;
 
   bullets.length = 0;
   asteroids.length = 0;
   particles.length = 0;
-  powerups.length = 0;            // (NEW)
-  popups.length = 0;              // (NEW)
+  powerups.length = 0;
+  popups.length = 0;
 
   setMusicTempo(1);
   setMusicLevel(1);
@@ -435,14 +470,14 @@ function goToMenu() {
   spawnTimer = 1;
   shake = 0;
   levelBanner = 0;
-  player.shield = false;          // (NEW)
-  player.rapidTimer = 0;          // (NEW)
+  player.shield = false;
+  player.rapidTimer = 0;
 
   bullets.length = 0;
   asteroids.length = 0;
   particles.length = 0;
-  powerups.length = 0;            // (NEW)
-  popups.length = 0;              // (NEW)
+  powerups.length = 0;
+  popups.length = 0;
 
   setMusicTempo(1);
   setMusicLevel(1);
@@ -483,13 +518,12 @@ function updatePlayer(dt) {
   player.y = Math.max(halfH, Math.min(canvas.height - halfH, player.y));
 
   player.invincible = Math.max(0, player.invincible - dt);
-  player.rapidTimer = Math.max(0, player.rapidTimer - dt);       // (NEW)
+  player.rapidTimer = Math.max(0, player.rapidTimer - dt);
 }
 
 function updateShooting(dt) {
   player.shootTimer -= dt;
 
-  // (CHANGED) With rapid fire the wait between shots is much shorter
   const delay = player.rapidTimer > 0 ? 0.1 : player.fireDelay;
 
   if (keys["Space"] && player.shootTimer <= 0) {
@@ -518,14 +552,14 @@ function updateAsteroids(dt) {
   for (let i = asteroids.length - 1; i >= 0; i--) {
     const a = asteroids[i];
 
-    a.x += a.vx * dt;
+    // (CHANGED) Falling down is steady, but the sideways position is a wave.
+    // The old straight-line movement and the wall-bounce code are gone.
+    a.age += dt;
     a.y += a.vy * dt;
+    a.x = a.baseX + Math.sin(a.phase + a.age * a.frequency) * a.amplitude;
+
     a.rotation += a.spin * dt;
     a.flash -= dt;
-
-    if (a.x < a.radius || a.x > canvas.width - a.radius) {
-      a.vx *= -1;
-    }
 
     if (a.y > canvas.height + a.radius + 20) {
       asteroids.splice(i, 1);
@@ -543,17 +577,17 @@ function checkBulletHits() {
 
       if (distance < a.radius + 4) {
         bullets.splice(j, 1);
-        a.hp -= 1;
+        a.hp -= BULLET_DAMAGE;                  // (CHANGED) was: a.hp -= 1
         a.flash = 0.08;
         spawnParticles(b.x, b.y, 4, "#ffee58", 120);
 
         if (a.hp <= 0) {
-          const points = a.maxHp * 10;
+          const points = a.maxHp;               // (CHANGED) score = the rock's starting health
           spawnParticles(a.x, a.y, 25 + a.radius, "#ff9a3c", 260);
           spawnParticles(a.x, a.y, 15, "#b8b0a8", 160);
           addScore(points);
-          addPopup(a.x, a.y, "+" + points, "#ffee58", 16 + a.maxHp * 3);   // (NEW)
-          maybeDropPowerup(a.x, a.y, a.maxHp);                              // (NEW)
+          addPopup(a.x, a.y, "+" + points, "#ffee58", Math.round(14 + points * 0.14));
+          maybeDropPowerup(a.x, a.y, rockTier(a.maxHp));    // (CHANGED)
           playSound("explode");
           asteroids.splice(i, 1);
           break;
@@ -568,7 +602,6 @@ function checkBulletHits() {
 function checkPlayerHits() {
   if (player.invincible > 0) return;
 
-  // (NEW) A shield makes the protected area bigger, so rocks pop on the bubble
   const hitRadius = player.shield ? 38 : player.radius;
 
   for (let i = asteroids.length - 1; i >= 0; i--) {
@@ -579,10 +612,9 @@ function checkPlayerHits() {
       spawnParticles(a.x, a.y, 30, "#ff9a3c", 260);
       asteroids.splice(i, 1);
 
-      // (NEW) The shield soaks up this hit and pops. No life is lost.
       if (player.shield) {
         player.shield = false;
-        player.invincible = 0.6;      // a short grace period
+        player.invincible = 0.6;
         shake = 0.2;
         spawnParticles(player.x, player.y, 30, "#00e5ff", 280);
         addPopup(player.x, player.y - 45, "SHIELD DOWN", "#00e5ff", 18);
@@ -596,7 +628,7 @@ function checkPlayerHits() {
       if (lives <= 0) {
         gameState = "gameover";
         gameOverTime = 0;
-        if (newHighScore) saveHighScore();
+        finishRun();                            // (CHANGED) saves the record AND builds the result
         shake = 0.8;
         spawnParticles(player.x, player.y, 90, "#ff3a8c", 420);
         spawnParticles(player.x, player.y, 50, "#7fe9ff", 300);
@@ -644,7 +676,7 @@ function updateParticles(dt) {
 function update(dt) {
   if (gameState === "paused") return;
 
-  nebulaOffset += 14 * dt;          // (NEW) the nebula drifts slowly (stars are faster = depth)
+  nebulaOffset += 14 * dt;
 
   for (const star of stars) {
     star.y += star.speed * dt;
@@ -663,7 +695,7 @@ function update(dt) {
     updateAsteroids(dt);
     checkBulletHits();
     checkPlayerHits();
-    updatePowerups(dt);             // (NEW)
+    updatePowerups(dt);
 
   } else if (gameState === "menu") {
     updateAsteroids(dt);
@@ -673,7 +705,7 @@ function update(dt) {
   }
 
   updateParticles(dt);
-  updatePopups(dt);                 // (NEW)
+  updatePopups(dt);
   shake = Math.max(0, shake - dt);
   fadeIn = Math.max(0, fadeIn - dt);
 }
@@ -821,9 +853,8 @@ function drawPlayer() {
   drawShip(1, true);
   ctx.restore();
 
-  // (NEW) The shield bubble: a softly pulsing cyan circle around the ship
   if (player.shield) {
-    const pulse = 0.5 + 0.5 * Math.sin(performance.now() / 150);   // goes 0 to 1 and back
+    const pulse = 0.5 + 0.5 * Math.sin(performance.now() / 150);
 
     ctx.save();
     ctx.translate(player.x, player.y);
@@ -918,11 +949,34 @@ function drawAsteroids() {
   }
 }
 
-// (NEW) Glowing orbs with a letter inside
+// (NEW) The health number on every rock. It is drawn separately, with no rotation,
+// so the digits always stay upright and easy to read while the rock spins.
+function drawAsteroidNumbers() {
+  ctx.save();
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.lineJoin = "round";
+
+  for (const a of asteroids) {
+    const size = Math.max(13, a.radius * 0.6);          // bigger rock = bigger digits
+    const text = String(Math.max(0, Math.ceil(a.hp)));
+
+    ctx.font = "bold " + size + "px " + FONT;
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = "rgba(10, 8, 20, 0.9)";            // dark outline for readability
+    ctx.fillStyle = a.flash > 0 ? "#ff4d6d" : "#ffffff";
+
+    ctx.strokeText(text, a.x, a.y + 1);                  // outline first
+    ctx.fillText(text, a.x, a.y + 1);                    // white digits on top
+  }
+
+  ctx.restore();
+}
+
 function drawPowerups() {
   for (const p of powerups) {
     const info = POWERUP_INFO[p.type];
-    const pulse = 1 + Math.sin(p.age * 6) * 0.1;      // gently grows and shrinks
+    const pulse = 1 + Math.sin(p.age * 6) * 0.1;
 
     ctx.save();
     ctx.translate(p.x, p.y);
@@ -949,14 +1003,13 @@ function drawPowerups() {
   }
 }
 
-// (NEW) Floating "+10" style texts
 function drawPopups() {
   ctx.save();
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
 
   for (const p of popups) {
-    ctx.globalAlpha = Math.min(1, (p.life / p.maxLife) * 2);   // stays solid, then fades
+    ctx.globalAlpha = Math.min(1, (p.life / p.maxLife) * 2);
     ctx.font = "bold " + p.size + "px " + FONT;
     ctx.fillStyle = p.color;
     ctx.shadowColor = p.color;
@@ -1036,7 +1089,6 @@ function drawHUD() {
   ctx.restore();
 }
 
-// (CHANGED) Also shows which power-ups are active, at the bottom center
 function drawBottomLabels() {
   ctx.save();
   ctx.font = "13px " + FONT;
@@ -1257,7 +1309,7 @@ function draw() {
                   (Math.random() - 0.5) * shake * 30);
   }
 
-  drawNebula();                     // (NEW) farthest back: the nebula clouds
+  drawNebula();
 
   ctx.fillStyle = "white";
   for (const star of stars) {
@@ -1272,13 +1324,14 @@ function draw() {
     ctx.globalAlpha = 1;
   } else {
     drawAsteroids();
+    drawAsteroidNumbers();          // (NEW) health numbers (not shown on the title screen)
   }
 
-  drawPowerups();                   // (NEW)
+  drawPowerups();
   drawBullets();
   drawParticles();
   drawPlayer();
-  drawPopups();                     // (NEW) on top of the action
+  drawPopups();
 
   ctx.restore();
 
